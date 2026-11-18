@@ -13,6 +13,9 @@
 #define SYNTH_UI_SEQ_STEPS 16
 #define SYNTH_SEQ_NOTE   0x01   /* step plays a note (otherwise a rest) */
 #define SYNTH_SEQ_ACCENT 0x02
+/* Per-wedge effect sends (synth_ui_voice_t::sends); the value is also the synth bus. */
+#define SYNTH_SEND_REVERB 0x01
+#define SYNTH_SEND_ECHO   0x02
 
 typedef struct {
     uint32_t frequency_centi_hz;
@@ -33,6 +36,8 @@ typedef struct {
     uint8_t arp_group;
     uint32_t arp_start_ms;
     uint32_t arp_base_trigger;
+    uint8_t pump;    /* 0-100: how much this voice ducks on each kick */
+    uint8_t sends;   /* SYNTH_SEND_* */
 } synth_ui_voice_t;
 
 typedef struct {
@@ -48,6 +53,8 @@ typedef struct {
     synth_envelope_t envelope;
     uint32_t start_step;     /* global 16th-note index (esp_timer ms / step ms) of step 0 */
     uint32_t base_trigger;
+    uint8_t pump;
+    uint8_t sends;
     synth_seq_step_t steps[SYNTH_UI_SEQ_STEPS];
 } synth_ui_sequence_t;
 
@@ -61,6 +68,7 @@ typedef struct {
     void (*set_delay)(uint16_t time_ms, uint8_t feedback_pct, uint8_t mix_pct);
     void (*set_tempo)(uint16_t bpm);
     void (*set_sequence)(uint8_t index, const synth_ui_sequence_t *sequence);
+    void (*set_reverb)(uint8_t room, uint8_t mix_pct);  /* room 0-2 = small/medium/large */
 } synth_ui_audio_callbacks_t;
 
 void synth_ui_init(lv_obj_t *screen, const synth_ui_audio_callbacks_t *audio);

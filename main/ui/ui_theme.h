@@ -84,10 +84,11 @@ extern "C" {
 
 /* Per-wedge note editor */
 #define UI_NOTES_TABS_Y        100
-#define UI_NOTES_TOP           172
-#define UI_NOTES_ROW_H         74
+#define UI_NOTES_TOP           166
+#define UI_NOTES_ROW_H         66
 #define UI_NOTES_ROW_W         440
-#define UI_NOTES_BTN           64
+#define UI_NOTES_BTN           58
+#define UI_NOTES_TAB_W         108
 
 /* Value mapping: X/Y normalised over this box (pad diameter) */
 #define UI_MAP_MIN             60

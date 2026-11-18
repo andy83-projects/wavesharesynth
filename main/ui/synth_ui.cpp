@@ -86,6 +86,13 @@ static constexpr const char *kNvsEnvKey = "env_v1";
 /* Per-wedge volume (0-100%), applied to its live notes, layers and loop. */
 static uint8_t g_level[UI_PROG_COUNT];
 static constexpr const char *kNvsLevelKey = "level_v1";
+/* Per-wedge kick pump depth (0-100%) and effect sends (SYNTH_SEND_*). */
+static uint8_t g_pump[UI_PROG_COUNT];
+static uint8_t g_sends[UI_PROG_COUNT];
+static constexpr const char *kNvsPumpKey = "pump_v1";
+static constexpr const char *kNvsSendsKey = "sends_v1";
+
+static bool is_drum_preset(uint16_t preset) { return (preset >= 18 && preset <= 20) || (preset >= 40 && preset <= 47); }
 
 static uint16_t wedge_volume(uint16_t volume, uint8_t wedge)
 {
@@ -160,6 +167,12 @@ struct FxSettings {
     uint8_t mix_pct;
 };
 static FxSettings g_fx = {0, 40, 30};
+/* Shared reverb: room size (0-2) and return level; wedges choose to send to it. */
+static uint8_t g_room = 1;
+static uint8_t g_reverb_mix = 30;
+static const char *const kRoomNames[3] = {"Small", "Medium", "Large"};
+static constexpr const char *kNvsRoomKey = "room";
+static constexpr const char *kNvsReverbMixKey = "rvb_mix";
 static constexpr uint8_t kMaxFeedbackPct = 90;
 static constexpr const char *kNvsFxKey = "fx_v1";
 
@@ -173,7 +186,7 @@ static constexpr uint16_t kNoPreset = 0xFFFF;
 
 struct MenuGroup {
     const char *name;
-    MenuItem items[6];
+    MenuItem items[12];
     uint8_t count;
 };
 
@@ -182,6 +195,8 @@ static const MenuGroup kMenu[] = {
     {"Keys", {{"FM e-piano", 4, 6}, {"FM bell", 4, 7}, {"Organ B3", 11, 8}, {"Organ + Leslie", 11, 9}}, 4},
     {"Plucked", {{"Nylon guitar", 10, 12}, {"Harp", 10, 13}, {"Pizzicato", 10, 14}}, 3},
     {"Drums", {{"Noise hat", 9, 18}, {"Noise snare", 9, 19}, {"Sine kick", 9, 20}}, 3},
+    {"Techno", {{"909 kick", 9, 40}, {"Hard kick", 9, 41}, {"Clap", 9, 42}, {"Closed hat", 9, 43},
+                {"Open hat", 9, 44}, {"Snare", 9, 45}, {"Rim", 9, 46}, {"Tom", 9, 47}}, 8},
     {"Wavetables", {{"Glass", 4, 24}, {"Formant", 0, 25}, {"Digital", 9, 26}}, 3},
     {"Samples", {{"Placeholders", 0, kNoPreset}}, 1},
 };
@@ -246,10 +261,10 @@ struct UiState {
     uint32_t last_tap_at = 0;
     lv_obj_t *notes_panel = nullptr;
     lv_obj_t *notes_title = nullptr;
-    lv_obj_t *notes_values[5]{};
-    lv_obj_t *notes_rows[5][2]{};   /* < and > buttons per row */
-    lv_obj_t *notes_tabs[3]{};
-    uint8_t notes_page = 0;         /* 0 = Notes, 1 = Sound, 2 = FX */
+    lv_obj_t *notes_values[6]{};
+    lv_obj_t *notes_rows[6][2]{};   /* < and > buttons per row */
+    lv_obj_t *notes_tabs[4]{};
+    uint8_t notes_page = 0;         /* 0 = Notes, 1 = Sound, 2 = Mix, 3 = FX */
     uint16_t active_preset = 0;
     bool acid_sweep = false;
     uint16_t acid_cutoff = 350;
@@ -403,6 +418,9 @@ static void load_notes(void)
     size_t size = sizeof(stored);
     uint16_t bpm = 0;
     if(nvs_get_u16(nvs, kNvsBpmKey, &bpm) == ESP_OK && bpm >= kMinBpm && bpm <= kMaxBpm) g_bpm = bpm;
+    uint8_t value = 0;
+    if(nvs_get_u8(nvs, kNvsRoomKey, &value) == ESP_OK && value < 3) g_room = value;
+    if(nvs_get_u8(nvs, kNvsReverbMixKey, &value) == ESP_OK && value <= 100) g_reverb_mix = value;
     FxSettings fx;
     size_t fx_size = sizeof(fx);
     if(nvs_get_blob(nvs, kNvsFxKey, &fx, &fx_size) == ESP_OK && fx_size == sizeof(fx) &&
@@ -420,6 +438,7 @@ static void load_notes(void)
 static void send_fx(void)
 {
     if(g_ui.audio.set_tempo) g_ui.audio.set_tempo(g_bpm);
+    if(g_ui.audio.set_reverb) g_ui.audio.set_reverb(g_room, g_reverb_mix);
     const uint16_t time_ms = (uint16_t)(15000u * kDelayDivisions[g_fx.division].sixteenths / g_bpm);
     if(g_ui.audio.set_delay) g_ui.audio.set_delay(time_ms, g_fx.feedback_pct, g_fx.mix_pct);
 }
@@ -459,6 +478,8 @@ static void send_sequence(uint8_t wedge)
     seq.envelope = g_env[wedge];
     seq.start_step = g_seq_start[wedge];
     seq.base_trigger = g_seq_trigger[wedge];
+    seq.pump = g_pump[wedge];
+    seq.sends = g_sends[wedge];
     memcpy(seq.steps, g_patterns[wedge].steps, sizeof(seq.steps));
     for(auto &step : seq.steps) step.volume = wedge_volume(step.volume, wedge);
     g_ui.audio.set_sequence(wedge, &seq);
@@ -468,12 +489,25 @@ static void load_env(void)
 {
     for(uint8_t i = 0; i < UI_PROG_COUNT; ++i) g_env[i] = preset_envelope(g_slots[i].preset);
     memset(g_level, 100, sizeof(g_level));
+    for(uint8_t i = 0; i < UI_PROG_COUNT; ++i) {
+        g_pump[i] = is_drum_preset(g_slots[i].preset) ? 0 : 50;  /* drums stay steady, the rest breathe */
+        g_sends[i] = SYNTH_SEND_ECHO;  /* echo reaches everything by default, as before */
+    }
     nvs_handle_t nvs;
     if(nvs_open(kNvsNamespace, NVS_READONLY, &nvs) != ESP_OK) return;
     uint8_t levels[UI_PROG_COUNT];
     size_t level_size = sizeof(levels);
     if(nvs_get_blob(nvs, kNvsLevelKey, levels, &level_size) == ESP_OK && level_size == sizeof(levels)) {
         for(uint8_t i = 0; i < UI_PROG_COUNT; ++i) if(levels[i] <= 100) g_level[i] = levels[i];
+    }
+    uint8_t stored_mix[UI_PROG_COUNT];
+    size_t mix_size = sizeof(stored_mix);
+    if(nvs_get_blob(nvs, kNvsPumpKey, stored_mix, &mix_size) == ESP_OK && mix_size == sizeof(stored_mix)) {
+        for(uint8_t i = 0; i < UI_PROG_COUNT; ++i) if(stored_mix[i] <= 100) g_pump[i] = stored_mix[i];
+    }
+    mix_size = sizeof(stored_mix);
+    if(nvs_get_blob(nvs, kNvsSendsKey, stored_mix, &mix_size) == ESP_OK && mix_size == sizeof(stored_mix)) {
+        for(uint8_t i = 0; i < UI_PROG_COUNT; ++i) g_sends[i] = stored_mix[i] & (SYNTH_SEND_REVERB | SYNTH_SEND_ECHO);
     }
     synth_envelope_t stored[UI_PROG_COUNT];
     size_t size = sizeof(stored);
@@ -490,6 +524,8 @@ static void save_env(void)
     if(err == ESP_OK) {
         err = nvs_set_blob(nvs, kNvsEnvKey, g_env, sizeof(g_env));
         if(err == ESP_OK) err = nvs_set_blob(nvs, kNvsLevelKey, g_level, sizeof(g_level));
+        if(err == ESP_OK) err = nvs_set_blob(nvs, kNvsPumpKey, g_pump, sizeof(g_pump));
+        if(err == ESP_OK) err = nvs_set_blob(nvs, kNvsSendsKey, g_sends, sizeof(g_sends));
         if(err == ESP_OK) err = nvs_commit(nvs);
         nvs_close(nvs);
     }
@@ -504,6 +540,8 @@ static void save_notes(void)
         err = nvs_set_blob(nvs, kNvsNotesKey, g_notes, sizeof(g_notes));
         if(err == ESP_OK) err = nvs_set_u16(nvs, kNvsBpmKey, g_bpm);
         if(err == ESP_OK) err = nvs_set_blob(nvs, kNvsFxKey, &g_fx, sizeof(g_fx));
+        if(err == ESP_OK) err = nvs_set_u8(nvs, kNvsRoomKey, g_room);
+        if(err == ESP_OK) err = nvs_set_u8(nvs, kNvsReverbMixKey, g_reverb_mix);
         if(err == ESP_OK) err = nvs_commit(nvs);
         nvs_close(nvs);
     }
@@ -729,6 +767,8 @@ static void publish_contacts(void)
         voices[i] = {notes[i], g_ui.active_preset, g_env[g_ui.program],
                      (uint8_t)(g_ui.arp ? 1 : 0), g_ui.arp_clock.started_ms, g_ui.arp_clock.base_trigger};
         voices[i].note.volume = wedge_volume(notes[i].volume, g_ui.program);
+        voices[i].pump = g_pump[g_ui.program];
+        voices[i].sends = g_sends[g_ui.program];
     }
     for(unsigned i = 0; i < kLayerSlots; ++i) {
         if(!g_layers[i].used) continue;
@@ -736,6 +776,8 @@ static void publish_contacts(void)
         synth_ui_voice_t &voice = voices[SYNTH_UI_MAX_CONTACTS + i];
         voice = g_layers[i].voice;
         voice.note.volume = wedge_volume(voice.note.volume, group.wedge);
+        voice.pump = g_pump[group.wedge];
+        voice.sends = g_sends[group.wedge];
         /* Arp group ids: 1 = live contacts, 2.. = background layer groups. */
         voice.arp_group = group.arp ? (uint8_t)(2 + g_layers[i].group) : 0;
         voice.arp_start_ms = group.clock.started_ms;
@@ -981,21 +1023,24 @@ static void update_picker_rows(void);
 enum EditField : uint8_t {
     F_KEY, F_SCALE, F_LOW, F_OCTAVES, F_TEMPO,
     F_ATTACK, F_DECAY, F_SUSTAIN, F_RELEASE, F_FILTER_DECAY,
-    F_LEVEL, F_DELAY, F_FEEDBACK, F_MIX, F_NONE
+    F_LEVEL, F_PUMP, F_REVERB_SEND, F_ECHO_SEND,
+    F_DELAY, F_FEEDBACK, F_MIX, F_ROOM, F_REVERB_MIX, F_NONE
 };
-static constexpr uint8_t kEditRows = 5;
+static constexpr uint8_t kEditRows = 6;
 static constexpr uintptr_t kEditDone = 0xFF, kEditTab = 0xF0;  /* kEditTab + page index */
-static constexpr uint8_t kEditPages = 3;
+static constexpr uint8_t kEditPages = 4;
 
 /* Which field each row edits on the current page; the 303 has its own envelope. */
 static const EditField *edit_fields(void)
 {
-    static const EditField notes[kEditRows] = {F_KEY, F_SCALE, F_LOW, F_OCTAVES, F_NONE};
-    static const EditField fx[kEditRows] = {F_TEMPO, F_DELAY, F_FEEDBACK, F_MIX, F_NONE};
-    static const EditField sound[kEditRows] = {F_ATTACK, F_DECAY, F_SUSTAIN, F_RELEASE, F_LEVEL};
-    static const EditField acid[kEditRows] = {F_DECAY, F_FILTER_DECAY, F_RELEASE, F_LEVEL, F_NONE};
+    static const EditField notes[kEditRows] = {F_KEY, F_SCALE, F_LOW, F_OCTAVES, F_NONE, F_NONE};
+    static const EditField sound[kEditRows] = {F_ATTACK, F_DECAY, F_SUSTAIN, F_RELEASE, F_NONE, F_NONE};
+    static const EditField acid[kEditRows] = {F_DECAY, F_FILTER_DECAY, F_RELEASE, F_NONE, F_NONE, F_NONE};
+    static const EditField mix[kEditRows] = {F_LEVEL, F_PUMP, F_REVERB_SEND, F_ECHO_SEND, F_NONE, F_NONE};
+    static const EditField fx[kEditRows] = {F_TEMPO, F_DELAY, F_FEEDBACK, F_MIX, F_ROOM, F_REVERB_MIX};
     if(g_ui.notes_page == 0) return notes;
-    if(g_ui.notes_page == 2) return fx;
+    if(g_ui.notes_page == 2) return mix;
+    if(g_ui.notes_page == 3) return fx;
     return is_acid_preset(g_slots[g_ui.notes_slot].preset) ? acid : sound;
 }
 
@@ -1040,6 +1085,15 @@ static void update_notes_editor(void)
         case F_DELAY: snprintf(text, sizeof(text), "Echo  %s", kDelayDivisions[g_fx.division].name); break;
         case F_FEEDBACK: snprintf(text, sizeof(text), "Repeats  %u%%", g_fx.feedback_pct); break;
         case F_MIX: snprintf(text, sizeof(text), "Echo mix  %u%%", g_fx.mix_pct); break;
+        case F_PUMP: snprintf(text, sizeof(text), "Kick pump  %u%%", g_pump[g_ui.notes_slot]); break;
+        case F_REVERB_SEND:
+            snprintf(text, sizeof(text), "Reverb  %s", (g_sends[g_ui.notes_slot] & SYNTH_SEND_REVERB) ? "On" : "Off");
+            break;
+        case F_ECHO_SEND:
+            snprintf(text, sizeof(text), "Echo  %s", (g_sends[g_ui.notes_slot] & SYNTH_SEND_ECHO) ? "On" : "Off");
+            break;
+        case F_ROOM: snprintf(text, sizeof(text), "Room  %s", kRoomNames[g_room]); break;
+        case F_REVERB_MIX: snprintf(text, sizeof(text), "Reverb mix  %u%%", g_reverb_mix); break;
         case F_LEVEL: snprintf(text, sizeof(text), "Volume  %u%%", g_level[g_ui.notes_slot]); break;
         case F_NONE: break;
         }
@@ -1128,6 +1182,26 @@ static void notes_button_event(lv_event_t *event)
         if(pct >= 0 && pct <= 100) g_fx.mix_pct = (uint8_t)pct;
         break;
     }
+    case F_PUMP: {
+        const int pct = g_pump[g_ui.notes_slot] + dir * 10;
+        if(pct >= 0 && pct <= 100) g_pump[g_ui.notes_slot] = (uint8_t)pct;
+        publish_contacts();
+        break;
+    }
+    case F_REVERB_SEND:
+        g_sends[g_ui.notes_slot] ^= SYNTH_SEND_REVERB;
+        publish_contacts();
+        break;
+    case F_ECHO_SEND:
+        g_sends[g_ui.notes_slot] ^= SYNTH_SEND_ECHO;
+        publish_contacts();
+        break;
+    case F_ROOM: g_room = (uint8_t)((g_room + 3 + dir) % 3); break;
+    case F_REVERB_MIX: {
+        const int pct = g_reverb_mix + dir * 10;
+        if(pct >= 0 && pct <= 100) g_reverb_mix = (uint8_t)pct;
+        break;
+    }
     case F_LEVEL: {
         const int pct = g_level[g_ui.notes_slot] + dir * 10;
         if(pct >= 0 && pct <= 100) g_level[g_ui.notes_slot] = (uint8_t)pct;
@@ -1170,9 +1244,10 @@ static void create_notes_editor(void)
     lv_obj_set_style_bg_opa(g_ui.notes_panel, LV_OPA_COVER, 0);
     g_ui.notes_title = label(g_ui.notes_panel, "", UI_FONT_TITLE, UI_OPA_TEXT_TITLE);
     lv_obj_align(g_ui.notes_title, LV_ALIGN_TOP_MID, 0, UI_NOTES_TABS_Y - 50);
-    static const char *const kTabNames[kEditPages] = {"Notes", "Sound", "FX"};
+    static const char *const kTabNames[kEditPages] = {"Notes", "Sound", "Mix", "FX"};
     for(uint8_t tab = 0; tab < kEditPages; ++tab) {
-        g_ui.notes_tabs[tab] = notes_button(kTabNames[tab], UI_CX - 195 + tab * 135, UI_NOTES_TABS_Y, 120, kEditTab + tab);
+        const int x = UI_CX - (kEditPages * UI_NOTES_TAB_W + (kEditPages - 1) * 8) / 2 + tab * (UI_NOTES_TAB_W + 8);
+        g_ui.notes_tabs[tab] = notes_button(kTabNames[tab], x, UI_NOTES_TABS_Y, UI_NOTES_TAB_W, kEditTab + tab);
     }
     for(uint8_t row = 0; row < kEditRows; ++row) {
         const int y = UI_NOTES_TOP + row * UI_NOTES_ROW_H;
@@ -1182,7 +1257,7 @@ static void create_notes_editor(void)
         g_ui.notes_values[row] = label(g_ui.notes_panel, "", UI_FONT_LIST, LV_OPA_COVER);
         lv_obj_set_width(g_ui.notes_values[row], UI_NOTES_ROW_W - 2 * UI_NOTES_BTN);
         lv_obj_set_style_text_align(g_ui.notes_values[row], LV_TEXT_ALIGN_CENTER, 0);
-        lv_obj_set_pos(g_ui.notes_values[row], UI_CX - UI_NOTES_ROW_W / 2 + UI_NOTES_BTN, y + 14);
+        lv_obj_set_pos(g_ui.notes_values[row], UI_CX - UI_NOTES_ROW_W / 2 + UI_NOTES_BTN, y + (UI_NOTES_BTN - 30) / 2);
     }
     notes_button("Done", UI_CX - 80, UI_NOTES_TOP + kEditRows * UI_NOTES_ROW_H + 6, 160, kEditDone);
     lv_obj_add_flag(g_ui.notes_panel, LV_OBJ_FLAG_HIDDEN);

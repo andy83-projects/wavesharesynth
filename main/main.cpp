@@ -7,6 +7,7 @@
 
 #include "driver/i2s_std.h"
 #include "driver/gpio.h"
+#include "driver/i2c_master.h"
 
 #include "bsp/esp-bsp.h"
 #include "bsp/display.h"
@@ -20,6 +21,7 @@
 #include <math.h>
 #include "ui/synth_ui.h"
 #include "acid_voice.h"
+#include "techno_drums.h"
 #include <new>
 
 #include "esp_log.h"
@@ -81,15 +83,73 @@ static inline int16_t clamp16(int32_t v)
     return (int16_t)(v > 32767 ? 32767 : (v < -32768 ? -32768 : v));
 }
 
-static inline int16_t apply_delay(int16_t dry)
+/* Echo return for one sample of echo-send input. */
+static inline int32_t echo_process(int32_t in)
 {
-    if(!delay_line) return dry;
+    if(!delay_line) return 0;
     const uint32_t length = desired_delay_samples;
     /* Off still advances and writes silence so re-enabling never replays stale audio. */
     const int32_t wet = length ? delay_line[(delay_pos + DELAY_MAX_SAMPLES - length) % DELAY_MAX_SAMPLES] : 0;
-    delay_line[delay_pos] = length ? clamp16(dry + ((wet * desired_delay_feedback) >> 8)) : 0;
+    delay_line[delay_pos] = length ? clamp16(in + ((wet * desired_delay_feedback) >> 8)) : 0;
     delay_pos = (delay_pos + 1) % DELAY_MAX_SAMPLES;
-    return clamp16(dry + ((wet * desired_delay_mix) >> 8));
+    return (wet * desired_delay_mix) >> 8;
+}
+
+/* Mono Freeverb (8 combs, 4 allpasses), tunings scaled from 44.1 to 32 kHz. */
+static constexpr int kCombLengths[8] = {810, 862, 927, 984, 1032, 1082, 1130, 1173};
+static constexpr int kAllpassLengths[4] = {403, 320, 247, 163};
+static float *reverb_memory = nullptr;
+static float *comb_buf[8], *allpass_buf[4];
+static int comb_pos[8], allpass_pos[4];
+static float comb_store[8];
+static volatile float reverb_feedback = 0.82f;
+static volatile float reverb_mix = 0.0f;
+
+static bool init_reverb(void)
+{
+    size_t total = 0;
+    for(int len : kCombLengths) total += len;
+    for(int len : kAllpassLengths) total += len;
+    reverb_memory = (float *)heap_caps_calloc(total, sizeof(float), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if(!reverb_memory) reverb_memory = (float *)heap_caps_calloc(total, sizeof(float), MALLOC_CAP_SPIRAM);
+    if(!reverb_memory) return false;
+    float *next = reverb_memory;
+    for(int i = 0; i < 8; ++i) { comb_buf[i] = next; next += kCombLengths[i]; }
+    for(int i = 0; i < 4; ++i) { allpass_buf[i] = next; next += kAllpassLengths[i]; }
+    return true;
+}
+
+static inline int32_t reverb_process(int32_t in)
+{
+    if(!reverb_memory) return 0;
+    const float x = in * 0.03f, feedback = reverb_feedback, damp = 0.3f;
+    float out = 0.0f;
+    for(int i = 0; i < 8; ++i) {
+        const float y = comb_buf[i][comb_pos[i]];
+        comb_store[i] = y * (1.0f - damp) + comb_store[i] * damp;
+        comb_buf[i][comb_pos[i]] = x + comb_store[i] * feedback;
+        if(++comb_pos[i] >= kCombLengths[i]) comb_pos[i] = 0;
+        out += y;
+    }
+    for(int i = 0; i < 4; ++i) {
+        const float y = allpass_buf[i][allpass_pos[i]];
+        allpass_buf[i][allpass_pos[i]] = out + y * 0.5f;
+        out = y - out;
+        if(++allpass_pos[i] >= kAllpassLengths[i]) allpass_pos[i] = 0;
+    }
+    return (int32_t)(out * reverb_mix);
+}
+
+/* Synth buses 1-3 carry voices with reverb (bit 0) and/or echo (bit 1) on; a
+ * tap on each copies its signal into the effect inputs. At master volume 255
+ * bus samples are ~1:1 with output samples. */
+static int32_t reverb_send[SYNTH_OUTPUT_BLOCK_MAX];
+static int32_t echo_send[SYNTH_OUTPUT_BLOCK_MAX];
+
+static void send_tap(int32_t *bus, int samples, int16_t *ep, int32_t *)
+{
+    if(ep[0] & SYNTH_SEND_REVERB) for(int i = 0; i < samples; ++i) reverb_send[i] += bus[i];
+    if(ep[0] & SYNTH_SEND_ECHO) for(int i = 0; i < samples; ++i) echo_send[i] += bus[i];
 }
 static Open303Voice *acid_voice = nullptr;
 static uint32_t acid_benchmark_worst_us = 0;
@@ -148,8 +208,35 @@ static void apply_synth_preset(uint16_t preset, uint16_t voice)
     case 12: case 13: case 14:
         synth.setWave(voice, preset == 13 ? WAVE_SINE : (preset == 12 ? WAVE_TRIANGLE : WAVE_PULSE));
         break;
-    case 18: case 19: case 20:
-        synth.setWave(voice, preset == 20 ? WAVE_SINE : WAVE_NOISE);
+    case 18: case 19:
+        synth.setWave(voice, WAVE_NOISE);
+        break;
+    /* Synthesized drums (main/techno_drums.h); cp = amp tau, start x10, pitch tau, drive x10, fold Hz. */
+    case 20:  /* Sine kick */
+        synth.setCustomWave(voice, TechnoDrums::Kick);
+        synth.setCustomParam(voice, 0, 160); synth.setCustomParam(voice, 1, 40);
+        synth.setCustomParam(voice, 2, 25);  synth.setCustomParam(voice, 4, 40);
+        break;
+    case 40:  /* 909 kick */
+        synth.setCustomWave(voice, TechnoDrums::Kick);
+        synth.setCustomParam(voice, 0, 260); synth.setCustomParam(voice, 1, 60);
+        synth.setCustomParam(voice, 2, 14);  synth.setCustomParam(voice, 4, 40);
+        break;
+    case 41:  /* Hard kick */
+        synth.setCustomWave(voice, TechnoDrums::Kick);
+        synth.setCustomParam(voice, 0, 220); synth.setCustomParam(voice, 1, 70);
+        synth.setCustomParam(voice, 2, 12);  synth.setCustomParam(voice, 3, 30);
+        synth.setCustomParam(voice, 4, 40);
+        break;
+    case 42: synth.setCustomWave(voice, TechnoDrums::Clap); break;
+    case 43: synth.setCustomWave(voice, TechnoDrums::Hat); synth.setCustomParam(voice, 0, 18); break;
+    case 44: synth.setCustomWave(voice, TechnoDrums::Hat); synth.setCustomParam(voice, 0, 150); break;
+    case 45: synth.setCustomWave(voice, TechnoDrums::Snare); break;
+    case 46: synth.setCustomWave(voice, TechnoDrums::Rim); break;
+    case 47:  /* Tom */
+        synth.setCustomWave(voice, TechnoDrums::Kick);
+        synth.setCustomParam(voice, 0, 180); synth.setCustomParam(voice, 1, 18);
+        synth.setCustomParam(voice, 2, 40);  synth.setCustomParam(voice, 4, 90);
         break;
     case 24: case 25: case 26:
         synth.setWavetable(voice, preset_wavetables[preset - 24], 256, BITS_16);
@@ -172,23 +259,25 @@ static synth_envelope_t voice_envelope[SYNTH_TOTAL_VOICES];
 static bool gate[SYNTH_TOTAL_VOICES]{};
 static uint32_t triggers[SYNTH_TOTAL_VOICES]{};
 static synth_ui_sequence_t sequences[SYNTH_UI_MAX_SEQUENCES]{};
-static int64_t kick_started_us[SYNTH_TOTAL_VOICES]{};
+static_assert(SAMPLE_RATE == (int)TechnoDrums::kRate, "drum voices assume the synth sample rate");
 
-/* Sine kick (preset 20): the tapped note folded into 40-80 Hz is the body, and
- * the pitch falls exponentially onto it from 4x above. */
-static bool is_kick_preset(uint16_t preset) { return preset == 20; }
+/* Kick "pump": every non-kick voice ducks when a kick fires and swells back
+ * over just under a beat, like sidechain compression without a compressor. */
+static volatile uint16_t arp_bpm = 120;
+static int64_t last_kick_us = 0;
+static uint8_t voice_bus[SYNTH_TOTAL_VOICES]{};
+static uint8_t acid_sends = 0;
 
-static uint32_t kick_body_centi_hz(uint32_t note_centi_hz)
+static bool is_kick_preset(uint16_t preset) { return preset == 20 || preset == 40 || preset == 41; }
+
+static float pump_gain(uint8_t pump_pct)
 {
-    uint32_t f = note_centi_hz ? note_centi_hz : 5000;
-    while(f > 8000) f /= 2;
-    while(f < 4000) f *= 2;
-    return f;
-}
-
-static uint32_t kick_pitch_centi_hz(uint32_t body, float t_ms)
-{
-    return body + (uint32_t)(3.0f * body * expf(-t_ms / 25.0f));
+    if(!pump_pct || !last_kick_us) return 1.0f;
+    const float beat_ms = 60000.0f / arp_bpm;
+    const float x = (esp_timer_get_time() - last_kick_us) / 1000.0f / (beat_ms * 0.85f);
+    if(x >= 1.0f) return 1.0f;
+    const float swell = x * x * (3.0f - 2.0f * x);  /* smoothstep: hold low, then breathe back in */
+    return 1.0f - pump_pct / 100.0f * (1.0f - swell);
 }
 static portMUX_TYPE sequence_lock = portMUX_INITIALIZER_UNLOCKED;
 static uint16_t acid_preset = UINT16_MAX;
@@ -196,7 +285,6 @@ static synth_envelope_t acid_envelope{};
 static bool acid_gate = false;
 static uint32_t acid_trigger = 0;
 static int acid_midi = -1;
-static volatile uint16_t arp_bpm = 120;
 
 /* Arps run here, on the audio core, so UI rendering can never stall them.
  * Each group plays one note at a time on its lowest slot; the other members
@@ -268,6 +356,8 @@ static void run_sequences(synth_ui_voice_t *out)
                        (step.flags & SYNTH_SEQ_ACCENT) != 0, false, false};
         out[i].preset = seq.preset;
         out[i].envelope = seq.envelope;
+        out[i].pump = seq.pump;
+        out[i].sends = seq.sends;
     }
 }
 
@@ -307,27 +397,26 @@ static void apply_voices(const synth_ui_voice_t *voices, uint16_t count, uint16_
         }
         const synth_ui_note_t &note = voice.note;
         const bool kick = is_kick_preset(voice.preset);
-        const uint32_t body = kick ? kick_body_centi_hz(note.frequency_centi_hz) : 0;
+        const uint16_t volume = (uint16_t)(note.volume * (kick ? 1.0f : pump_gain(voice.pump)) / active_count);
+        const uint8_t bus = voice.sends & (SYNTH_SEND_REVERB | SYNTH_SEND_ECHO);
+        if(voice_bus[i] != bus) {
+            synth.setVoiceBus(i, bus);
+            voice_bus[i] = bus;
+        }
         if(!gate[i] || triggers[i] != note.trigger) {
-            synth.noteOn(i, kick ? kick_pitch_centi_hz(body, 0) : note.frequency_centi_hz, note.volume / active_count);
+            synth.noteOn(i, note.frequency_centi_hz, volume);
             gate[i] = true;
             triggers[i] = note.trigger;
-            kick_started_us[i] = esp_timer_get_time();
+            if(kick) last_kick_us = esp_timer_get_time();
         } else {
-            if(!kick) synth.setFrequency(i, note.frequency_centi_hz);
-            synth.setVolume(i, note.volume / active_count);
-        }
-        if(kick) {
-            /* Chain short linear slides along the exponential drop: each block
-             * glides to where the curve will be by the next block. */
-            const float t_ms = (esp_timer_get_time() - kick_started_us[i]) / 1000.0f;
-            synth.slideFreq(i, kick_pitch_centi_hz(body, t_ms), kick_pitch_centi_hz(body, t_ms + 5.0f), 5);
+            synth.setFrequency(i, note.frequency_centi_hz);
+            synth.setVolume(i, volume);
         }
     }
 
     if(!acid) {
         if(acid_gate) acid_voice->note_off();
-        acid_gate = false;
+        acid_gate = false;  /* acid_sends stays so the release tail keeps its effects */
         return;
     }
     bool force_acid_envelope = false;
@@ -352,7 +441,8 @@ static void apply_voices(const synth_ui_voice_t *voices, uint16_t count, uint16_
         const bool moving_held_note = acid_gate && priority.trigger == acid_trigger;
         acid_voice->note_on(midi, priority.accent, priority.slide || moving_held_note, priority.volume);
     }
-    acid_voice->set_volume(priority.volume);
+    acid_voice->set_volume((uint16_t)(priority.volume * pump_gain(acid->pump)));
+    acid_sends = acid->sends;
     acid_trigger = priority.trigger;
     acid_midi = midi;
     acid_gate = true;
@@ -407,10 +497,15 @@ static void synth_output_callback(int16_t *samples, int num_samples)
         }
     }
     for (int i = 0; i < num_samples; i++) {
-        const int16_t sample = apply_delay(samples[i]);
+        int32_t reverb_in = reverb_send[i], echo_in = echo_send[i];
+        if(acid_sends & SYNTH_SEND_REVERB) reverb_in += acid_block[i];
+        if(acid_sends & SYNTH_SEND_ECHO) echo_in += acid_block[i];
+        const int16_t sample = clamp16(samples[i] + echo_process(echo_in) + reverb_process(reverb_in));
         synth_stereo_buffer[i * 2] = sample;
         synth_stereo_buffer[i * 2 + 1] = sample;
     }
+    memset(reverb_send, 0, sizeof(reverb_send));
+    memset(echo_send, 0, sizeof(echo_send));
     esp_codec_dev_write(speaker_codec_handle, synth_stereo_buffer,
                         num_samples * 2 * (int)sizeof(int16_t));
 }
@@ -436,6 +531,27 @@ esp_err_t init_i2c(void)
     ESP_LOGI(TAG, "BSP I2C master initialized on SDA=%d, SCL=%d (port %d)",
              I2C_SDA_PIN, I2C_SCL_PIN, BSP_I2C_NUM);
     return ESP_OK;
+}
+
+/* Logs every address that ACKs on the shared BSP I2C bus. Run after the codec and
+ * touch are up so their addresses are settled (GT911 picks 0x5D or 0x14 at reset).
+ * Used to check the I/O board's WM8960 (0x1A) won't collide. */
+static void scan_i2c_bus(void)
+{
+    i2c_master_bus_handle_t bus = bsp_i2c_get_handle();
+    if (bus == NULL) {
+        ESP_LOGW(TAG, "I2C scan skipped: no BSP bus handle");
+        return;
+    }
+    int found = 0;
+    for (uint16_t addr = 0x08; addr < 0x78; addr++) {
+        if (i2c_master_probe(bus, addr, 20) == ESP_OK) {
+            ESP_LOGI(TAG, "I2C scan: device at 0x%02X", addr);
+            found++;
+        }
+    }
+    ESP_LOGI(TAG, "I2C scan: %d device(s) found; WM8960 address 0x1A is %s", found,
+             i2c_master_probe(bus, 0x1A, 20) == ESP_OK ? "TAKEN" : "free");
 }
 
 esp_err_t init_codec(void)
@@ -545,6 +661,11 @@ esp_err_t init_synth(void)
     ESP_RETURN_ON_FALSE(synth.beginCustom(SAMPLE_RATE, synth_output_callback), ESP_FAIL,
                         TAG, "Failed to initialize ESP32Synth custom output");
     synth.setMasterVolume(255);
+    for(uint8_t bus = 1; bus <= (SYNTH_SEND_REVERB | SYNTH_SEND_ECHO); ++bus) {
+        synth.setBusFX(bus, 0, FX_CUSTOM, send_tap);
+        synth.setBusFXParam(bus, 0, 0, bus);
+        synth.setBusMix(bus, 255);
+    }
     synth.setWave(0, WAVE_SINE);
     synth.setEnv(0, 5, 40, 220, 120);
     ESP_LOGI(TAG, "ESP32Synth initialized at %d Hz with codec output callback", SAMPLE_RATE);
@@ -678,6 +799,13 @@ static void ui_set_sequence(uint8_t index, const synth_ui_sequence_t *sequence)
     portEXIT_CRITICAL(&sequence_lock);
 }
 
+static void ui_set_reverb(uint8_t room, uint8_t mix_pct)
+{
+    static const float kFeedback[] = {0.70f, 0.82f, 0.90f};
+    reverb_feedback = kFeedback[room < 3 ? room : 2];
+    reverb_mix = (mix_pct > 100 ? 100 : mix_pct) / 100.0f;
+}
+
 static void ui_set_tempo(uint16_t bpm)
 {
     arp_bpm = bpm;
@@ -701,6 +829,7 @@ static void init_ui(void)
         .set_delay = ui_set_delay,
         .set_tempo = ui_set_tempo,
         .set_sequence = ui_set_sequence,
+        .set_reverb = ui_set_reverb,
     };
     synth_ui_init(lv_screen_active(), &audio);
 }
@@ -721,6 +850,7 @@ extern "C" void app_main(void)
     delay_line = (int16_t *)heap_caps_calloc(DELAY_MAX_SAMPLES, sizeof(int16_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     if (!delay_line) delay_line = (int16_t *)heap_caps_calloc(DELAY_MAX_SAMPLES, sizeof(int16_t), MALLOC_CAP_SPIRAM);
     if (!delay_line) ESP_LOGE(TAG, "Delay buffer allocation failed; echo disabled");
+    if (!init_reverb()) ESP_LOGE(TAG, "Reverb buffer allocation failed; reverb disabled");
 
     /* Initialize buses before the codec and audio path. */
     if (init_i2c() != ESP_OK) {
@@ -769,6 +899,7 @@ extern "C" void app_main(void)
         ESP_LOGE(TAG, "Failed to enable display backlight");
     }
 
+    scan_i2c_bus();
     ESP_LOGI(TAG, "=== Boot complete ===");
 
     /* Keep the audio path initialized, but leave playback silent until the UI
