@@ -1,0 +1,9 @@
+# KiCad MCP / tool output
+.mcp-backups/
+*_drc_violations.json
+drc_report.json
+# KiCad local state and caches
+*.kicad_prl
+*.lck
+fp-info-cache
+*-backups/
